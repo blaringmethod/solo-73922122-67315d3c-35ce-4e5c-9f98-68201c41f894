@@ -12,6 +12,8 @@ from .artwork import ArtworkError
 from .seed import (
     DEFAULT_ARTWORK_ID,
     run_miscut_demo,
+    run_pickup_broken_demo,
+    run_pickup_demo,
     run_shared_edge_demo,
 )
 
@@ -160,6 +162,8 @@ def create_report(
         return _error(422, e.message, e.details)
     except service.NotFound as e:
         return _error(404, str(e))
+    except service.Conflict as e:
+        return _error(409, e.message, e.details)
 
 
 # --------------------------------------------------------------------------- #
@@ -213,6 +217,62 @@ def reset_state(payload: dict[str, Any] | None = Body(default=None)):
 
 
 # --------------------------------------------------------------------------- #
+# 连片取件（留共边、整片取下交后道分切）
+# --------------------------------------------------------------------------- #
+
+_PICKUP_EXAMPLES = {
+    "default": {
+        "summary": "登记甲乙连片：共边 L2 留着不切，整片取下",
+        "value": {"piece_ids": ["A", "B"]},
+    },
+    "with_artwork": {
+        "summary": "指定图稿号并附带备注",
+        "value": {"artwork_id": "default", "piece_ids": ["A", "B"],
+                  "note": "留 L2 共边，整片移交后道分切"},
+    },
+    "broken": {
+        "summary": "共边已切开后再报连片：将被 409 退回原清单",
+        "value": {"piece_ids": ["A", "B"]},
+    },
+}
+
+
+@router.get("/api/pickups/candidates", tags=["连片取件"],
+            summary="查询沿未切共边相连的连片组及当前是否可取")
+def get_pickup_candidates(artwork_id: str | None = Query(default=None)):
+    try:
+        return service.pickup_candidates_view(artwork_id)
+    except service.NotFound as e:
+        return _error(404, str(e))
+    except ArtworkError as e:
+        return _error(422, e.message, e.details)
+
+
+@router.get("/api/pickups", tags=["连片取件"],
+            summary="取件进度：已取走的件与移交后道分切的共边线")
+def list_pickups(artwork_id: str | None = Query(default=None)):
+    try:
+        return service.list_pickups_view(artwork_id)
+    except service.NotFound as e:
+        return _error(404, str(e))
+
+
+@router.post("/api/pickups", tags=["连片取件"],
+             summary="登记连片取件：填图稿号与这一组的全部件号，仅受理落库时仍可取且未取走的整片")
+def register_pickup(
+    payload: dict[str, Any] = Body(..., openapi_examples=_PICKUP_EXAMPLES)
+):
+    try:
+        return service.register_pickup(payload)
+    except ArtworkError as e:
+        return _error(422, e.message, e.details)
+    except service.NotFound as e:
+        return _error(404, str(e))
+    except service.Conflict as e:
+        return _error(409, e.message, e.details)
+
+
+# --------------------------------------------------------------------------- #
 # /docs 一键演示
 # --------------------------------------------------------------------------- #
 
@@ -243,6 +303,30 @@ def demo_miscut_get():
 @router.post("/api/demo/reset", tags=["演示场景"], summary="把默认演示稿恢复到全新未切状态")
 def demo_reset():
     return service.reset(DEFAULT_ARTWORK_ID)
+
+
+@router.post("/api/demo/pickup", tags=["演示场景"],
+             summary="演示三：留共边连片取件——镂空全切、独有外廓切断，共边 L2 不切整片取下")
+def demo_pickup_post():
+    return run_pickup_demo()
+
+
+@router.get("/api/demo/pickup", tags=["演示场景"],
+            summary="演示三（GET 版，浏览器/curl 可直接打开）")
+def demo_pickup_get():
+    return run_pickup_demo()
+
+
+@router.post("/api/demo/pickup-broken", tags=["演示场景"],
+             summary="演示四：共边先被切开拆散连片，取件登记 409 退回原清单")
+def demo_pickup_broken_post():
+    return run_pickup_broken_demo()
+
+
+@router.get("/api/demo/pickup-broken", tags=["演示场景"],
+            summary="演示四（GET 版）")
+def demo_pickup_broken_get():
+    return run_pickup_broken_demo()
 
 
 # --------------------------------------------------------------------------- #

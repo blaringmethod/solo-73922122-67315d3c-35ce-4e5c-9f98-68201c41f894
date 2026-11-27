@@ -47,7 +47,8 @@ app = FastAPI(
         {"name": "图稿", "description": "提交/查询图稿：≤14 条刀线，每件含外廓线与镂空线"},
         {"name": "实切进度", "description": "上报线号 + 收刀端，SQLite 持久化，同线重报刀尖不变"},
         {"name": "续切刀路", "description": "最少额外起刀的续切顺序与刀线方向；受阻时停发刀路"},
-        {"name": "演示场景", "description": "/docs 一键演示共边续切与误切受阻"},
+        {"name": "连片取件", "description": "留共边整片取下交后道分切：候选组查询、取件登记、取件进度"},
+        {"name": "演示场景", "description": "/docs 一键演示共边续切、误切受阻与连片取件"},
     ],
     description=(
         "一张纸上切多件纸样，相邻两件的**共边只切一次**。\n\n"
@@ -114,8 +115,13 @@ def root():
             "resume_plan": "GET /api/plan  (也支持 POST /api/plan 直算)",
             "state": "GET /api/state",
             "reset": "POST /api/reset",
+            "pickup_candidates": "GET /api/pickups/candidates",
+            "register_pickup": "POST /api/pickups",
+            "pickup_progress": "GET /api/pickups",
             "demo_shared_edge": "POST|GET /api/demo/shared-edge",
             "demo_miscut": "POST|GET /api/demo/miscut",
+            "demo_pickup": "POST|GET /api/demo/pickup",
+            "demo_pickup_broken": "POST|GET /api/demo/pickup-broken",
         },
         "aliases": [
             "/artwork", "/artworks", "/report", "/reports", "/cut",
@@ -170,6 +176,21 @@ _DEMO_HTML = """<!doctype html>
     末刀 L4 一切完甲件即脱落，系统保留全部实切记录并停发刀路。</p>
     <button onclick="runDemo('miscut', this)">运行误切脚本</button>
     <button class="secondary" onclick="callApi('POST','/api/reset',{},'miscut-out')">重置实切进度</button>
+  </section>
+  <section class="card">
+    <h2>③ 连片取件：留共边整片取下 <span class="pill ok">移交后道分切</span></h2>
+    <p class="muted">先把两件镂空 L8/L9 与各件独有外廓（L1/L3/L4、L5/L6/L7）全切完，
+    <b>共边 L2 留着不切</b>，登记 <code>piece_ids=[A,B]</code> 整片取下。续切跳过 L2，
+    对 L2 的实切上报会被 409 退回。</p>
+    <button onclick="runDemo('pickup', this)">运行连片取件脚本</button>
+    <button class="secondary" onclick="callApi('GET','/api/pickups',null,'out')">查询取件进度 /api/pickups</button>
+  </section>
+  <section class="card">
+    <h2>④ 共边先切：连片被拆散 <span class="pill bad">登记退回原清单</span></h2>
+    <p class="muted">共边 L2 也被切开后，A、B 之间不再有未切共边相连，连片拆散。
+    此时登记取件返回 <b>409</b>，并在 details 中带回原报件号清单。</p>
+    <button onclick="runDemo('pickup-broken', this)">运行拆散退回脚本</button>
+    <button class="secondary" onclick="callApi('POST','/api/reset',{},'out')">重置实切进度</button>
   </section>
   <section class="card full">
     <h2>刀路步骤（最近一次 /api/plan 可视化）</h2>

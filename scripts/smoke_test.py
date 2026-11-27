@@ -107,6 +107,76 @@ def main() -> None:
     check("POST /api/plan 直算相连两线 0 起刀",
           s == 200 and p["extra_starts"] == 0, str(p.get("extra_starts")))
 
+    # ---- 连片取件：留共边整片取下 ----
+    call("POST", "/api/reset", {})
+    # 镂空全切 + 独有外廓全切，共边 L2 不切
+    for line_id, end in [
+        ("L8", 8), ("L9", 10),
+        ("L1", 2), ("L3", 4), ("L4", 1),
+        ("L5", 5), ("L6", 6), ("L7", 3),
+    ]:
+        s, _ = call("POST", "/api/reports", {"line_id": line_id, "retract_end": end})
+        assert s == 200
+    s, c = call("GET", "/api/pickups/candidates")
+    check("候选连片组 A+B 可取且移交线为 L2",
+          s == 200 and len(c["groups"]) == 1
+          and c["groups"][0]["piece_ids"] == ["A", "B"]
+          and c["groups"][0]["handed_lines"] == ["L2"]
+          and c["groups"][0]["eligible"] is True)
+
+    s, reg = call("POST", "/api/pickups", {"piece_ids": ["A", "B"]})
+    check("连片取件登记 200", s == 200 and reg["registered"] is True)
+    check("登记记录含全部件号与移交共边",
+          reg["pickup"]["piece_ids"] == ["A", "B"]
+          and reg["pickup"]["handed_lines"] == ["L2"])
+    check("续切方案跳过移交线 L2",
+          "L2" not in reg["plan"]["order"]
+          and reg["plan"]["excluded_lines"] == ["L2"])
+
+    # 取件先落库：移交线实切上报必须 409 退回且不落库
+    s, rej = call("POST", "/api/reports",
+                  {"line_id": "L2", "retract_end": 3}, allow_fail=True)
+    check("移交线 L2 实切上报 409 退回",
+          s == 409 and rej["details"][0]["code"] == "line_handed_over")
+    s, st = call("GET", "/api/state")
+    check("退回上报未落库，实切仍为 8 条且刀尖保留",
+          st["cut_count"] == 8 and st["current_tip"] == 3
+          and st["picked_piece_ids"] == ["A", "B"]
+          and st["handed_over_lines"] == ["L2"])
+    s, pp = call("GET", "/api/pickups")
+    check("取件进度列出已取件与移交线",
+          pp["picked_piece_ids"] == ["A", "B"]
+          and pp["handed_over_lines"] == ["L2"]
+          and len(pp["pickups"]) == 1)
+
+    # 重复登记同一连片 → 409
+    s, dup = call("POST", "/api/pickups",
+                  {"piece_ids": ["A", "B"]}, allow_fail=True)
+    check("已取走连片重复登记 409", s == 409)
+
+    # ---- 共边先切拆散连片：登记 409 退回原清单 ----
+    call("POST", "/api/reset", {})
+    for line_id, end in [
+        ("L8", 8), ("L9", 10),
+        ("L1", 2), ("L2", 3), ("L3", 4), ("L4", 1),
+        ("L5", 5), ("L6", 6), ("L7", 3),
+    ]:
+        call("POST", "/api/reports", {"line_id": line_id, "retract_end": end})
+    s, broken = call("POST", "/api/pickups",
+                     {"piece_ids": ["A", "B"]}, allow_fail=True)
+    check("共边切开后连片登记 409 且退回原清单",
+          s == 409 and broken["details"]["code"] == "connected_sheet_broken"
+          and broken["details"]["requested_piece_ids"] == ["A", "B"])
+
+    # 一键演示端点
+    s, d = call("POST", "/api/demo/pickup")
+    check("连片取件演示脚本 200",
+          s == 200 and d["registration"]["registered"] is True
+          and "L2" not in d["plan"]["order"])
+    s, d = call("GET", "/api/demo/pickup-broken")
+    check("连片拆散演示脚本 200 且含退回信息",
+          s == 200 and d["registration_rejection"] is not None)
+
     # 还原到干净演示态
     call("POST", "/api/reset", {})
     print(f"\n[smoke] ALL {PASS} CHECKS PASSED")

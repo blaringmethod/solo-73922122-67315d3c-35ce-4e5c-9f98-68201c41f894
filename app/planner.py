@@ -57,12 +57,17 @@ def optimize_plan(
     tip_key: str | None,
     *,
     latched_blockers: list[dict[str, Any]] | None = None,
+    excluded_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     """计算续切方案。
 
     ``latched_blockers`` 是历史上已经触发、需要人工/重置才能解除的受阻事件；
     与当前状态判定出的 blocker 取并集，任一非空则停发刀路。
+
+    ``excluded_keys`` 是已随连片取件**移交后道分切**的未切共边：续切时跳过
+    这些线（既不排入刀路，也不计入剩余），但原始实切记录与刀尖保持不变。
     """
+    excluded_keys = excluded_keys or set()
     n = len(art.lines)
     key_to_idx = {ln.key: i for i, ln in enumerate(art.lines)}
 
@@ -71,7 +76,10 @@ def optimize_plan(
         if k in key_to_idx:
             cut_mask |= 1 << key_to_idx[k]
 
-    statuses = all_piece_statuses(art, cut_keys)
+    # 移交线在规划视角视同“不再由本机处理”，不参与剩余刀路与状态判定
+    effective_cut_keys = cut_keys | excluded_keys
+
+    statuses = all_piece_statuses(art, effective_cut_keys)
     now_blocked = [s for s in statuses if s["blocked"]]
 
     # 合并“当前受阻”与“历史闭锁”，按 piece_id 去重
@@ -102,6 +110,10 @@ def optimize_plan(
         }
     blockers = list(blocked_map.values())
 
+    excluded_line_ids = [
+        art.lines[i].id for i in range(n)
+        if art.lines[i].key in excluded_keys
+    ]
     base: dict[str, Any] = {
         "artwork_id": art.id,
         "artwork_name": art.name,
@@ -111,6 +123,9 @@ def optimize_plan(
         "tip_known": tip_key is not None,
         "cut_line_count": (cut_mask.bit_count()),
         "total_line_count": n,
+        "excluded_line_keys": sorted(excluded_keys),
+        "excluded_lines": excluded_line_ids,
+        "handed_over_lines": excluded_line_ids,
         "piece_statuses": statuses,
         "blocked_pieces": blockers,
         "blocked_piece": blockers[0] if blockers else None,
@@ -142,7 +157,10 @@ def optimize_plan(
         )
         return base
 
-    remaining = [i for i in range(n) if not (cut_mask >> i) & 1]
+    remaining = [
+        i for i in range(n)
+        if not (cut_mask >> i) & 1 and art.lines[i].key not in excluded_keys
+    ]
     if not remaining:
         base.update(
             status="complete",
@@ -153,7 +171,11 @@ def optimize_plan(
             min_extra_starts=0,
             min_starts=0,
             additional_starts=0,
-            message="全部刀线均已切完，无需续切。",
+            message=(
+                "全部刀线均已处理，无需续切。"
+                if not excluded_line_ids
+                else "除已随连片取件移交后道分切的刀线外，其余刀线均已切完，无需续切。"
+            ),
         )
         return base
 

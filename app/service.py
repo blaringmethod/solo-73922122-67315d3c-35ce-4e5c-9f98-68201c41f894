@@ -13,12 +13,28 @@ from .artwork import (
     scalar_key,
     unwrap_body,
 )
+from .pickup import (
+    PickupError,
+    locate_group,
+    pickup_candidates,
+    public_candidates,
+    validate_pickup_artwork,
+)
 from .planner import optimize_plan
 from .status import all_piece_statuses, current_blockers
 
 
 class NotFound(LookupError):
     pass
+
+
+class Conflict(RuntimeError):
+    """请求与当前板上状态冲突（HTTP 409）。``details`` 为结构化明细。"""
+
+    def __init__(self, message: str, details: Any = None):
+        super().__init__(message)
+        self.message = message
+        self.details = details if details is not None else []
 
 
 # --------------------------------------------------------------------------- #
@@ -81,6 +97,26 @@ def report_cut(body: dict[str, Any]) -> dict[str, Any]:
               "valid_line_ids": [ln.id for ln in art.lines]}],
         )
     line = art.line_by_key[line_key]
+
+    # 已随连片取件移交后道分切的未切共边：实切上报一律退回，不落库、不动刀尖
+    pickup_state = db.get_pickup_state(art.id)
+    if line_key in pickup_state["handed_line_keys"]:
+        pickups = db.list_pickups(art.id)
+        owner = next(
+            (pk for pk in pickups if line_key in pk.get("handed_line_keys", [])),
+            None,
+        )
+        raise Conflict(
+            f"刀线 {line.id!r} 已随连片取件移交后道分切，不应在本机续切，"
+            "实切上报退回",
+            [{
+                "code": "line_handed_over",
+                "line_id": line.id,
+                "pickup_id": owner.get("pickup_id") if owner else None,
+                "group_code": owner.get("group_code") if owner else None,
+                "piece_ids": owner.get("piece_ids") if owner else None,
+            }],
+        )
 
     raw_end = first_key(body, _RETRACT_KEYS)
     if raw_end is None:
@@ -177,13 +213,19 @@ def stored_plan(
     tip_key = progress["tip_key"]
     if tip_override is not None:
         tip_key = art.resolve_endpoint_key(tip_override)
+    # 取件先落库：移交的未切共边在续切方案中跳过
+    pickup_state = db.get_pickup_state(art.id)
     plan = optimize_plan(
         art,
         progress["cut_keys"],
         tip_key,
         latched_blockers=_latched_for_planner(progress),
+        excluded_keys=pickup_state["handed_line_keys"],
     )
     plan["persisted"] = True
+    plan["picked_piece_ids"] = [
+        p.id for p in art.pieces if p.key in pickup_state["picked_piece_keys"]
+    ]
     return plan
 
 
@@ -191,6 +233,9 @@ def state_view(artwork_id: str | None = None) -> dict[str, Any]:
     art = load_artwork(artwork_id)
     progress = db.get_progress(art.id)
     key_line = art.line_by_key
+    pickup_state = db.get_pickup_state(art.id)
+    picked_keys = pickup_state["picked_piece_keys"]
+    handed_keys = pickup_state["handed_line_keys"]
 
     cut_lines = []
     for c in progress["cuts"]:
@@ -220,6 +265,17 @@ def state_view(artwork_id: str | None = None) -> dict[str, Any]:
             }
         )
 
+    piece_statuses = all_piece_statuses(art, progress["cut_keys"])
+    for st in piece_statuses:
+        p = next(
+            (pp for pp in art.pieces if str(pp.id) == str(st["piece_id"])),
+            None,
+        )
+        st["picked_up"] = bool(p and p.key in picked_keys)
+
+    pickups = db.list_pickups(art.id)
+    public_pickups = [_public_pickup(art, rec) for rec in pickups]
+
     return {
         "artwork_id": art.id,
         "artwork_name": art.name,
@@ -229,9 +285,163 @@ def state_view(artwork_id: str | None = None) -> dict[str, Any]:
         "total_lines": len(art.lines),
         "cut_lines": cut_lines,
         "report_events": events,
-        "piece_statuses": all_piece_statuses(art, progress["cut_keys"]),
+        "piece_statuses": piece_statuses,
         "latched_blocks": progress["blocks"],
         "shared_lines": [key_line[k].id for k in art.shared_line_keys()],
+        "pickups": public_pickups,
+        "picked_piece_ids": [
+            p.id for p in art.pieces if p.key in picked_keys
+        ],
+        "handed_over_lines": [
+            key_line[k].id for k in sorted(handed_keys) if k in key_line
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 连片取件
+# --------------------------------------------------------------------------- #
+
+_PIECE_ID_LIST_KEYS = (
+    "piece_ids", "pieces", "piece_id_list", "parts", "item_ids",
+    "件号", "件号清单", "纸样件号", "连片件号",
+)
+
+
+def _resolve_piece_keys(art: Artwork, raw_ids: list[Any]) -> list[str]:
+    keys: list[str] = []
+    unknown: list[Any] = []
+    for raw in raw_ids:
+        pkey = scalar_key(raw)
+        if any(p.key == pkey for p in art.pieces):
+            if pkey not in keys:
+                keys.append(pkey)
+        else:
+            unknown.append(raw)
+    if unknown:
+        raise ArtworkError(
+            f"件号 {unknown!r} 不在图稿 {art.id!r} 中",
+            [{"unknown_piece_ids": unknown,
+              "valid_piece_ids": [p.id for p in art.pieces]}],
+        )
+    return keys
+
+
+def _public_pickup(art: Artwork, rec: dict[str, Any]) -> dict[str, Any]:
+    key_line = art.line_by_key
+    return {
+        "pickup_id": rec.get("pickup_id"),
+        "group_code": rec.get("group_code"),
+        "piece_ids": rec.get("piece_ids", []),
+        "handed_lines": [
+            key_line[k].id for k in rec.get("handed_line_keys", []) if k in key_line
+        ],
+        "registered_at": rec.get("registered_at"),
+    }
+
+
+def pickup_candidates_view(artwork_id: str | None = None) -> dict[str, Any]:
+    art = load_artwork(artwork_id)
+    errors = validate_pickup_artwork(art)
+    if errors:
+        raise ArtworkError("该图稿不适用连片取件", errors)
+    progress = db.get_progress(art.id)
+    pickup_state = db.get_pickup_state(art.id)
+    groups = pickup_candidates(
+        art, progress["cut_keys"], pickup_state["picked_piece_keys"]
+    )
+    return {
+        "ok": True,
+        "artwork_id": art.id,
+        "artwork_name": art.name,
+        "eligible_groups": [g for g in groups if g["eligible"]],
+        "groups": public_candidates(groups),
+        "pickups": [_public_pickup(art, rec) for rec in db.list_pickups(art.id)],
+    }
+
+
+def register_pickup(body: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise ArtworkError("取件登记请求体必须是 JSON 对象")
+
+    artwork_id = first_key(body, _ART_ID_KEYS)
+    art = load_artwork(str(artwork_id) if artwork_id is not None else None)
+
+    errors = validate_pickup_artwork(art)
+    if errors:
+        raise ArtworkError("该图稿不适用连片取件", errors)
+
+    raw_pieces = first_key(body, _PIECE_ID_LIST_KEYS)
+    if raw_pieces is None:
+        raise ArtworkError("取件登记缺少 piece_ids（这一组的全部件号）")
+    if not isinstance(raw_pieces, (list, tuple)) or not raw_pieces:
+        raise ArtworkError("piece_ids 必须是非空件号数组")
+    requested_keys = _resolve_piece_keys(art, list(raw_pieces))
+
+    progress = db.get_progress(art.id)
+    pickup_state = db.get_pickup_state(art.id)
+
+    # 落库时仍可取且尚未取走：locate_group 内部按当前实切集合重新判定
+    try:
+        group = locate_group(
+            art,
+            progress["cut_keys"],
+            requested_keys,
+            pickup_state["picked_piece_keys"],
+        )
+    except PickupError as exc:
+        # 共边已切拆散连片 / 组未做完 / 已取走：登记退回原清单（409）
+        raise Conflict(exc.message, exc.details) from exc
+
+    handed_keys = group["handed_line_keys"]
+    piece_ids = [
+        next(p.id for p in art.pieces if p.key == pk) for pk in group["piece_keys"]
+    ]
+    handed_ids = [art.line_by_key[k].id for k in handed_keys]
+    group_code = group["group_code"]
+
+    record = db.save_pickup(
+        art.id,
+        group_code,
+        group["piece_keys"],
+        piece_ids,
+        handed_keys,
+        handed_ids,
+        {
+            "note": first_key(body, ("note", "remark", "备注")),
+        },
+    )
+
+    # 取件先落库：续切跳过这组未切共边；实切记录与刀尖保持原样
+    plan = stored_plan(art.id)
+    return {
+        "ok": True,
+        "registered": True,
+        "artwork_id": art.id,
+        "artwork_name": art.name,
+        "pickup": _public_pickup(art, record),
+        "pickups": [_public_pickup(art, rec) for rec in db.list_pickups(art.id)],
+        "plan": plan,
+    }
+
+
+def list_pickups_view(artwork_id: str | None = None) -> dict[str, Any]:
+    art = load_artwork(artwork_id)
+    recs = db.list_pickups(art.id)
+    return {
+        "ok": True,
+        "artwork_id": art.id,
+        "artwork_name": art.name,
+        "pickups": [_public_pickup(art, rec) for rec in recs],
+        "picked_piece_ids": [
+            p.id for p in art.pieces
+            if p.key in db.get_pickup_state(art.id)["picked_piece_keys"]
+        ],
+        "handed_over_lines": [
+            art.line_by_key[k].id
+            for k in sorted(db.get_pickup_state(art.id)["handed_line_keys"])
+            if k in art.line_by_key
+        ],
     }
 
 

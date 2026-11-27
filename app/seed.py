@@ -1,4 +1,4 @@
-"""首次启动写入的演示图稿与两个一键演示脚本。
+"""首次启动写入的演示图稿与四个一键演示脚本。
 
 拓扑（端点只有编号，不依赖坐标）::
 
@@ -12,6 +12,10 @@
     乙件外廓 = L2 L5 L6 L7（方形），镂空 = L9（端点 9-10）
 
 L2(2-3) 是甲乙共边，全局只有一条刀线，只切一次。合计 9 条刀线 ≤ 14。
+
+连片取件演示（run_pickup_demo）保留 L2 不切，把 L8/L9 镂空与其余 6 条
+独有外廓全切完后登记甲乙整片取下；run_pickup_broken_demo 则连 L2 一起切，
+演示连片被拆散后取件登记 409 退回原清单。
 """
 
 from __future__ import annotations
@@ -139,4 +143,110 @@ def run_miscut_demo() -> dict[str, Any]:
         ],
         "state": state,
         "plan": plan,
+    }
+
+
+def run_pickup_demo() -> dict[str, Any]:
+    """留共边连片取件：镂空全切、独有外廓切断，共边 L2 不切整片取下。"""
+    ensure_seed()
+    service.reset(DEFAULT_ARTWORK_ID)
+
+    log: list[dict[str, Any]] = []
+    # 1) 两件镂空全切：L8（甲）、L9（乙）
+    log.append(_report("L8", 8))
+    log.append(_report("L9", 10))
+    # 2) 各件独有外廓全切：甲 L1/L3/L4，乙 L5/L6/L7；共边 L2 始终不切
+    for line_id, end in [
+        ("L1", 2), ("L3", 4), ("L4", 1),
+        ("L5", 5), ("L6", 6), ("L7", 3),
+    ]:
+        log.append(_report(line_id, end))
+
+    before = service.state_view(DEFAULT_ARTWORK_ID)
+    candidates = service.pickup_candidates_view(DEFAULT_ARTWORK_ID)
+
+    # 3) 登记连片取件：图稿号 + 这一组的全部件号
+    registration = service.register_pickup(
+        {"artwork_id": DEFAULT_ARTWORK_ID, "piece_ids": ["A", "B"],
+         "note": "留 L2 共边，整片取下交后道分切"}
+    )
+
+    # 4) 取件先落库：对移交线 L2 的实切上报必须退回（409，不落库）
+    report_rejection: dict[str, Any] | None = None
+    try:
+        service.report_cut(
+            {"artwork_id": DEFAULT_ARTWORK_ID, "line_id": "L2", "retract_end": 3}
+        )
+    except Exception as exc:  # noqa: BLE001 - 演示脚本需要捕获并展示退回结果
+        report_rejection = {
+            "type": type(exc).__name__,
+            "message": getattr(exc, "message", str(exc)),
+            "details": getattr(exc, "details", []),
+        }
+
+    plan = service.stored_plan(DEFAULT_ARTWORK_ID)
+    state = service.state_view(DEFAULT_ARTWORK_ID)
+    return {
+        "scenario": "connected-sheet-pickup",
+        "title": "连片取件：镂空全切、独有外廓切断，共边 L2 留着不切，甲乙整片取下",
+        "artwork": DEMO_ARTWORK,
+        "operator_log": log,
+        "candidates_before_registration": candidates,
+        "state_before_registration": {
+            "cut_lines": before["cut_lines"],
+            "current_tip": before["current_tip"],
+        },
+        "registration": registration,
+        "handed_line_report_rejection": report_rejection,
+        "key_points": [
+            "共边 L2 全程未切，沿未切共边识别出连片组 A+B（两件相连）",
+            "组内镂空 L8/L9 全切、每件独有外廓全部切断，才列为可取",
+            "登记只受理落库时仍可取且尚未取走的整片；取件记录持久化在 SQLite",
+            "取件先落库后续切跳过 L2；对 L2 的实切上报被 409 退回且不落库",
+            "原始实切记录与刀尖保留；/api/pickups 可查已取件与移交线",
+        ],
+        "state": state,
+        "plan": plan,
+    }
+
+
+def run_pickup_broken_demo() -> dict[str, Any]:
+    """共边先被切开拆散连片：取件登记 409 退回原清单。"""
+    ensure_seed()
+    service.reset(DEFAULT_ARTWORK_ID)
+
+    log: list[dict[str, Any]] = []
+    # 镂空与独有外廓照切，但共边 L2 也被切了 → 连片被拆散
+    for line_id, end in [
+        ("L8", 8), ("L9", 10),
+        ("L1", 2), ("L2", 3), ("L3", 4), ("L4", 1),
+        ("L5", 5), ("L6", 6), ("L7", 3),
+    ]:
+        log.append(_report(line_id, end))
+
+    rejection: dict[str, Any] | None = None
+    try:
+        service.register_pickup(
+            {"artwork_id": DEFAULT_ARTWORK_ID, "piece_ids": ["A", "B"]}
+        )
+    except Exception as exc:  # noqa: BLE001 - 演示脚本展示 409 退回
+        rejection = {
+            "type": type(exc).__name__,
+            "message": getattr(exc, "message", str(exc)),
+            "details": getattr(exc, "details", []),
+        }
+
+    state = service.state_view(DEFAULT_ARTWORK_ID)
+    return {
+        "scenario": "connected-sheet-broken-by-cut-shared-edge",
+        "title": "共边 L2 先被切开，连片被拆散：取件登记退回原清单",
+        "artwork": DEMO_ARTWORK,
+        "operator_log": log,
+        "registration_rejection": rejection,
+        "key_points": [
+            "共边 L2 已切，沿未切共边找不到 A+B 连片（连通性断开）",
+            "登记返回 409，details 带回原报件号清单 requested_piece_ids=['A','B']",
+            "没有任何取件记录落库；实切记录照常保留",
+        ],
+        "state": state,
     }

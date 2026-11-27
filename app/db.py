@@ -61,6 +61,18 @@ CREATE TABLE IF NOT EXISTS blocks (
     created_at TEXT NOT NULL,
     PRIMARY KEY (artwork_id, piece_key)
 );
+CREATE TABLE IF NOT EXISTS pickups (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    artwork_id  TEXT NOT NULL,
+    group_code  TEXT NOT NULL,
+    piece_keys  TEXT NOT NULL,
+    piece_ids   TEXT NOT NULL,
+    handed_keys TEXT NOT NULL,
+    handed_ids  TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pickups_artwork ON pickups(artwork_id);
 """
 
 
@@ -128,11 +140,12 @@ def save_artwork(artwork_id: str, name: str, payload: dict[str, Any]) -> None:
             "payload=excluded.payload, created_at=excluded.created_at",
             (artwork_id, name, json.dumps(payload, ensure_ascii=False), now_iso()),
         )
-        # 图稿被替换：旧实切进度不再匹配新拓扑，清掉该稿进度与闭锁
+        # 图稿被替换：旧实切进度不再匹配新拓扑，清掉该稿进度、闭锁与取件登记
         conn.execute("DELETE FROM line_cuts WHERE artwork_id=?", (artwork_id,))
         conn.execute("DELETE FROM report_events WHERE artwork_id=?", (artwork_id,))
         conn.execute("DELETE FROM tip_state WHERE artwork_id=?", (artwork_id,))
         conn.execute("DELETE FROM blocks WHERE artwork_id=?", (artwork_id,))
+        conn.execute("DELETE FROM pickups WHERE artwork_id=?", (artwork_id,))
         conn.commit()
     set_current_artwork(artwork_id)
 
@@ -342,5 +355,86 @@ def reset_progress(artwork_id: str) -> dict[str, int]:
         c4 = conn.execute(
             "DELETE FROM blocks WHERE artwork_id=?", (artwork_id,)
         ).rowcount
+        c5 = conn.execute(
+            "DELETE FROM pickups WHERE artwork_id=?", (artwork_id,)
+        ).rowcount
         conn.commit()
-    return {"line_cuts": c1, "report_events": c2, "tip_state": c3, "blocks": c4}
+    return {
+        "line_cuts": c1, "report_events": c2, "tip_state": c3,
+        "blocks": c4, "pickups": c5,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 连片取件登记
+# --------------------------------------------------------------------------- #
+
+def save_pickup(
+    artwork_id: str,
+    group_code: str,
+    piece_keys: list[str],
+    piece_ids: list[Any],
+    handed_keys: list[str],
+    handed_ids: list[Any],
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """落一条连片取件登记。返回带时间戳与序号的完整记录。"""
+    ts = now_iso()
+    record = dict(payload)
+    record.update(
+        artwork_id=artwork_id,
+        group_code=group_code,
+        piece_keys=list(piece_keys),
+        piece_ids=list(piece_ids),
+        handed_line_keys=list(handed_keys),
+        handed_lines=list(handed_ids),
+        registered_at=ts,
+    )
+    with _lock, _connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO pickups(artwork_id,group_code,piece_keys,piece_ids,"
+            "handed_keys,handed_ids,payload,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                artwork_id, group_code,
+                json.dumps(piece_keys, ensure_ascii=False),
+                json.dumps(piece_ids, ensure_ascii=False),
+                json.dumps(handed_keys, ensure_ascii=False),
+                json.dumps(handed_ids, ensure_ascii=False),
+                json.dumps(record, ensure_ascii=False),
+                ts,
+            ),
+        )
+        conn.commit()
+        pickup_id = cur.lastrowid
+    record["pickup_id"] = pickup_id
+    return record
+
+
+def list_pickups(artwork_id: str) -> list[dict[str, Any]]:
+    with _lock, _connect() as conn:
+        rows = conn.execute(
+            "SELECT id,payload,created_at FROM pickups WHERE artwork_id=? ORDER BY id",
+            (artwork_id,),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        payload = json.loads(r["payload"])
+        payload.setdefault("pickup_id", r["id"])
+        payload.setdefault("registered_at", r["created_at"])
+        out.append(payload)
+    return out
+
+
+def get_pickup_state(artwork_id: str) -> dict[str, Any]:
+    """汇总取件登记：已取件号集合与全部移交线 key 集合。"""
+    with _lock, _connect() as conn:
+        rows = conn.execute(
+            "SELECT piece_keys,handed_keys FROM pickups WHERE artwork_id=? ORDER BY id",
+            (artwork_id,),
+        ).fetchall()
+    picked: set[str] = set()
+    handed: set[str] = set()
+    for r in rows:
+        picked.update(json.loads(r["piece_keys"]))
+        handed.update(json.loads(r["handed_keys"]))
+    return {"picked_piece_keys": picked, "handed_line_keys": handed}
